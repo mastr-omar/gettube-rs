@@ -52,13 +52,13 @@ Requires the Rust toolchain (`cargo`):
 ```bash
 git clone [https://github.com/mastr-omar/gettube-rs.git](https://github.com/mastr-omar/gettube-rs.git)
 cd gettube-rs
-./install.sh
+bash install.sh
 ```
 This builds the release binary, installs it to `~/.local/bin/gettube`, and adds **GetTube** with its icon to your desktop Applications menu.
 
 To uninstall:
 ```bash
-./uninstall.sh
+bash uninstall.sh
 ```
 
 ---
