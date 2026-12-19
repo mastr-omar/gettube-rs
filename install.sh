@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-APP_NAME="gettube"
+APP_NAME="gettube-rs"
 BIN_DIR="$HOME/.local/bin"
 ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
 APP_DIR="$HOME/.local/share/applications"
@@ -22,7 +22,7 @@ fi
 # Create .desktop entry for the applications menu
 cat << DESKTOP > "$APP_DIR/$APP_NAME.desktop"
 [Desktop Entry]
-Name=GetTube
+Name=GetTube RS
 Comment=Fast YouTube Video, Playlist & Channel Downloader
 Exec=$BIN_DIR/$APP_NAME
 Icon=$APP_NAME
