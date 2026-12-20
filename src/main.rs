@@ -133,6 +133,7 @@ struct GetTubeApp {
     connections: usize,
     items_range: String,
     cookies_browser: String,
+    cookies_file: String,
     audio_only: bool,
     number_files: bool,
     save_desc: bool,
@@ -161,6 +162,7 @@ impl GetTubeApp {
             connections: 4,
             items_range: String::new(),
             cookies_browser: "None".to_string(),
+            cookies_file: String::new(),
             audio_only: false,
             number_files: true,
             save_desc: false,
@@ -199,6 +201,17 @@ fn build_command(program: &str) -> Command {
     cmd
 }
 
+fn apply_cookies_arg(cmd: &mut Command, cookies_browser: &str, cookies_file: &str) {
+    if cookies_browser == "cookies.txt" {
+        let path = cookies_file.trim();
+        if !path.is_empty() && Path::new(path).is_file() {
+            cmd.args(["--cookies", path]);
+        }
+    } else if cookies_browser != "None" {
+        cmd.args(["--cookies-from-browser", cookies_browser]);
+    }
+}
+
 fn has_binary(name: &str) -> bool {
     build_command(name)
         .arg("--version")
@@ -219,6 +232,42 @@ fn open_folder(path: &str) {
         let _ = Command::new("xdg-open").arg(path).spawn();
     }
 }
+fn text_context_menu(resp: &egui::Response, text: &mut String) -> bool {
+    let mut modified = false;
+    resp.context_menu(|ui| {
+        if ui.button("Paste").clicked() {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(clip) = cb.get_text() {
+                    *text = clip.trim().to_string();
+                    modified = true;
+                }
+            }
+            ui.close_menu();
+        }
+        if ui.add_enabled(!text.is_empty(), egui::Button::new("Copy")).clicked() {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(text.clone());
+            }
+            ui.close_menu();
+        }
+        if ui.add_enabled(!text.is_empty(), egui::Button::new("Cut")).clicked() {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(text.clone());
+            }
+            text.clear();
+            modified = true;
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.add_enabled(!text.is_empty(), egui::Button::new("Clear")).clicked() {
+            text.clear();
+            modified = true;
+            ui.close_menu();
+        }
+    });
+    modified
+}
+
 
 fn is_channel_url(url: &str) -> bool {
     let u = url.to_lowercase();
@@ -451,7 +500,7 @@ fn update_parent_playlist_stats(s: &mut SharedState, pi: usize, active_speed: Op
             let fail_cnt = sel_videos.iter().filter(|v| v.status == "Failed").count();
             let dl_cnt = sel_videos
                 .iter()
-                .filter(|v| v.status == "Downloading")
+                .filter(|v| v.status == "Downloading" || v.status == "Retrying...")
                 .count();
             if dl_cnt > 0 {
                 pl.status = format!("Downloading ({}/{})", done_cnt + dl_cnt, sel_videos.len());
@@ -475,6 +524,7 @@ fn fetch_single_playlist_entries(
     quality: &str,
     audio_only: bool,
     cookies: &str,
+    cookies_file: &str,
 ) -> Result<(String, Vec<DownloadRow>), String> {
     let mut cmd = build_command("yt-dlp");
     cmd.args([
@@ -484,9 +534,7 @@ fn fetch_single_playlist_entries(
         "--ignore-errors",
         "--no-warnings",
     ]);
-    if cookies != "None" {
-        cmd.args(["--cookies-from-browser", cookies]);
-    }
+    apply_cookies_arg(&mut cmd, cookies, cookies_file);
     cmd.arg(pl_url);
 
     let out = cmd
@@ -846,12 +894,19 @@ impl GetTubeApp {
         let quality = self.quality.clone();
         let audio_only = self.audio_only;
         let cookies = self.cookies_browser.clone();
+        let cookies_file = self.cookies_file.clone();
         let state = Arc::clone(&self.state);
         let preview_gen = Arc::clone(&self.preview_gen);
 
         thread::spawn(move || {
-            let res =
-                fetch_single_playlist_entries(&pl_url, pl_selected, &quality, audio_only, &cookies);
+            let res = fetch_single_playlist_entries(
+                &pl_url,
+                pl_selected,
+                &quality,
+                audio_only,
+                &cookies,
+                &cookies_file,
+            );
 
             if preview_gen.load(Ordering::SeqCst) != my_gen {
                 return;
@@ -894,6 +949,7 @@ impl GetTubeApp {
         let quality = self.quality.clone();
         let audio_only = self.audio_only;
         let cookies = self.cookies_browser.clone();
+        let cookies_file = self.cookies_file.clone();
         let state = Arc::clone(&self.state);
         let preview_gen = Arc::clone(&self.preview_gen);
 
@@ -907,10 +963,15 @@ impl GetTubeApp {
             let is_ch = mode == "channel" || is_channel_url(&raw_url);
             let is_pl = !is_ch && (mode == "playlist" || is_playlist_url(&raw_url));
 
-            // Unified Playlist mode: single collapsible parent PlaylistGroup
             if is_pl {
-                let res =
-                    fetch_single_playlist_entries(&raw_url, true, &quality, audio_only, &cookies);
+                let res = fetch_single_playlist_entries(
+                    &raw_url,
+                    true,
+                    &quality,
+                    audio_only,
+                    &cookies,
+                    &cookies_file,
+                );
                 if preview_gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
@@ -956,7 +1017,6 @@ impl GetTubeApp {
                 return;
             }
 
-            // Channel playlists view: fetch playlists first, then auto-fetch each playlist's details
             if is_ch && ch_type == "playlists" {
                 let base = raw_url.trim_end_matches('/');
                 let pl_tab_url = format!("{base}/playlists");
@@ -969,9 +1029,7 @@ impl GetTubeApp {
                     "--ignore-errors",
                     "--no-warnings",
                 ]);
-                if cookies != "None" {
-                    cmd.args(["--cookies-from-browser", &cookies]);
-                }
+                apply_cookies_arg(&mut cmd, &cookies, &cookies_file);
                 cmd.arg(&pl_tab_url);
 
                 let mut collected_pl: Vec<PlaylistGroup> = Vec::new();
@@ -1084,6 +1142,7 @@ impl GetTubeApp {
                         &quality,
                         audio_only,
                         &cookies,
+                        &cookies_file,
                     );
 
                     if preview_gen.load(Ordering::SeqCst) != my_gen {
@@ -1122,7 +1181,6 @@ impl GetTubeApp {
                 return;
             }
 
-            // Standard flat view (single video, or channel videos/shorts/all)
             let mut target_urls: Vec<String> = Vec::new();
             if is_ch {
                 let base = raw_url.trim_end_matches('/').to_string();
@@ -1157,9 +1215,7 @@ impl GetTubeApp {
                 if mode == "video" && !is_channel_url(&turl) && !is_playlist_url(&turl) {
                     cmd.arg("--no-playlist");
                 }
-                if cookies != "None" {
-                    cmd.args(["--cookies-from-browser", &cookies]);
-                }
+                apply_cookies_arg(&mut cmd, &cookies, &cookies_file);
                 cmd.arg(&turl);
 
                 match cmd.output() {
@@ -1314,18 +1370,27 @@ impl GetTubeApp {
         let parallel = self.parallel.max(1);
         let connections = self.connections;
         let cookies = self.cookies_browser.clone();
+        let cookies_file = self.cookies_file.clone();
         let mode = self.mode.clone();
 
         let state = Arc::clone(&self.state);
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let pause_flag = Arc::clone(&self.pause_flag);
 
-        // (target, url, video_id, pl_folder, item_num, est_bytes)
         let jobs_list: Vec<(JobTarget, String, String, String, usize, u64)> = {
             let mut s = state.lock().unwrap();
             s.downloading = true;
             s.paused = false;
             s.status = "Downloading...".to_string();
+
+            if cookies == "cookies.txt"
+                && (cookies_file.trim().is_empty() || !Path::new(cookies_file.trim()).is_file())
+            {
+                s.logs.push(
+                    "[Warning] cookies.txt not found or empty — continuing without cookies."
+                        .to_string(),
+                );
+            }
 
             if !s.playlists.is_empty() {
                 let mut list = Vec::new();
@@ -1420,6 +1485,7 @@ impl GetTubeApp {
                 let archive_path = archive_path.clone();
                 let quality = quality.clone();
                 let cookies = cookies.clone();
+                let cookies_file = cookies_file.clone();
                 let mode = mode.clone();
 
                 handles.push(thread::spawn(move || {
@@ -1486,7 +1552,6 @@ impl GetTubeApp {
                             video_id
                         };
 
-                        // Manual archive check before starting download
                         if use_archive
                             && !vid_id.is_empty()
                             && archived_ids.lock().unwrap().contains(&vid_id)
@@ -1513,54 +1578,8 @@ impl GetTubeApp {
                             base_save_path.clone()
                         };
 
-                        // Auto-disable aria2c for Audio Only or Non-ASCII paths (Arabic, etc.)
                         let path_is_ascii = target_dir.to_string_lossy().is_ascii();
                         let use_aria2_here = aria2_available && !audio_only && path_is_ascii;
-
-                        let mut cmd = build_command("yt-dlp");
-                        cmd.args([
-                            "--newline",
-                            "--progress",
-                            "--progress-template",
-                            "download:GETTUBE_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
-                            "--print",
-                            "after_move:GETTUBE_FILE:%(filepath)s",
-                            "--continue",
-                            "--ignore-errors",
-                        ]);
-                        #[cfg(target_os = "windows")]
-                        cmd.arg("--windows-filenames");
-
-                        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-                        if audio_only {
-                            cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
-                        } else {
-                            let fmt = match quality.as_str() {
-                                "best" => "bestvideo+bestaudio/best".to_string(),
-                                "worst" => "worstvideo+worstaudio/worst".to_string(),
-                                q => format!("bestvideo[height<={q}]+bestaudio/best[height<={q}]/best"),
-                            };
-                            cmd.args(["-f", &fmt, "--merge-output-format", "mp4"]);
-                        }
-
-                        if embed_cover {
-                            cmd.arg("--embed-thumbnail");
-                        }
-                        if save_desc {
-                            cmd.arg("--write-description");
-                        }
-                        if cookies != "None" {
-                            cmd.args(["--cookies-from-browser", &cookies]);
-                        }
-                        if use_aria2_here {
-                            cmd.args([
-                                "--downloader",
-                                "aria2c",
-                                "--downloader-args",
-                                &format!("aria2c:-c -x {connections} -s {connections} -k 1M"),
-                            ]);
-                        }
 
                         let subdir = if create_subfolders && pl_folder.is_empty() && mode != "video"
                         {
@@ -1589,12 +1608,10 @@ impl GetTubeApp {
                                 format!("{dir_str}/{subdir}{prefix}%(title)s.%(ext)s")
                             }
                         };
-                        cmd.args(["-o", &out_tmpl, &item_url]);
 
                         let initial_dir_bytes = dir_total_size(&target_dir);
                         let monitor_stop = Arc::new(AtomicBool::new(false));
 
-                        // Background 0.5s disk-size & avg-speed monitor when aria2c is active
                         let monitor_handle = if use_aria2_here {
                             let m_stop = Arc::clone(&monitor_stop);
                             let m_state = Arc::clone(&state);
@@ -1663,87 +1680,191 @@ impl GetTubeApp {
                             None
                         };
 
+                        // Retry loop for up to 3 seconds on failure
+                        let retry_deadline = Instant::now() + Duration::from_secs(3);
+                        let mut exit_ok = false;
                         let mut final_filepath: Option<PathBuf> = None;
 
-                        match cmd.spawn() {
-                            Ok(mut child) => {
-                                let stdout = child.stdout.take();
-                                {
-                                    let mut s = state.lock().unwrap();
-                                    s.active_children.insert(worker_id, child);
-                                }
+                        loop {
+                            if cancel_flag.load(Ordering::SeqCst)
+                                || pause_flag.load(Ordering::SeqCst)
+                            {
+                                break;
+                            }
 
-                                if let Some(out) = stdout {
-                                    for line in BufReader::new(out).lines().flatten() {
-                                        if let Some(fp) = line.strip_prefix("GETTUBE_FILE:") {
-                                            let trimmed = fp.trim();
-                                            if !trimmed.is_empty() {
-                                                final_filepath = Some(PathBuf::from(trimmed));
-                                            }
-                                        } else if let Some((pct, spd)) = parse_progress_line(&line)
-                                        {
-                                            let mut s = state.lock().unwrap();
-                                            set_status(
-                                                &mut s,
-                                                &target,
-                                                "Downloading",
-                                                Some(pct),
-                                                Some(spd),
-                                            );
-                                        } else {
-                                            let mut s = state.lock().unwrap();
-                                            s.logs.push(line);
-                                        }
-                                        ctx.request_repaint();
+                            let mut cmd = build_command("yt-dlp");
+                            cmd.args([
+                                "--newline",
+                                "--progress",
+                                "--progress-template",
+                                "download:GETTUBE_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+                                "--print",
+                                "after_move:GETTUBE_FILE:%(filepath)s",
+                                "--continue",
+                                "--ignore-errors",
+                                "--retries",
+                                "3",
+                                "--fragment-retries",
+                                "3",
+                                "--retry-sleep",
+                                "1",
+                            ]);
+                            #[cfg(target_os = "windows")]
+                            cmd.arg("--windows-filenames");
+
+                            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+                            if audio_only {
+                                cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+                            } else {
+                                let fmt = match quality.as_str() {
+                                    "best" => "bestvideo+bestaudio/best".to_string(),
+                                    "worst" => "worstvideo+worstaudio/worst".to_string(),
+                                    q => format!(
+                                        "bestvideo[height<={q}]+bestaudio/best[height<={q}]/best"
+                                    ),
+                                };
+                                cmd.args(["-f", &fmt, "--merge-output-format", "mp4"]);
+                            }
+
+                            if embed_cover {
+                                cmd.arg("--embed-thumbnail");
+                            }
+                            if save_desc {
+                                cmd.arg("--write-description");
+                            }
+                            apply_cookies_arg(&mut cmd, &cookies, &cookies_file);
+
+                            if use_aria2_here {
+                                cmd.args([
+                                    "--downloader",
+                                    "aria2c",
+                                    "--downloader-args",
+                                    &format!("aria2c:-c -x {connections} -s {connections} -k 1M"),
+                                ]);
+                            }
+
+                            cmd.args(["-o", &out_tmpl, &item_url]);
+
+                            final_filepath = None;
+                            let attempt_ok = match cmd.spawn() {
+                                Ok(mut child) => {
+                                    let stdout = child.stdout.take();
+                                    let stderr = child.stderr.take();
+                                    {
+                                        let mut s = state.lock().unwrap();
+                                        s.active_children.insert(worker_id, child);
                                     }
-                                }
 
-                                monitor_stop.store(true, Ordering::SeqCst);
-                                if let Some(h) = monitor_handle {
-                                    let _ = h.join();
-                                }
+                                    // Read stderr in background to surface errors in Events without blocking
+                                    let err_handle = stderr.map(|err_pipe| {
+                                        let err_state = Arc::clone(&state);
+                                        let err_ctx = ctx.clone();
+                                        thread::spawn(move || {
+                                            for line in BufReader::new(err_pipe).lines().flatten() {
+                                                if !line.trim().is_empty() {
+                                                    err_state.lock().unwrap().logs.push(line);
+                                                    err_ctx.request_repaint();
+                                                }
+                                            }
+                                        })
+                                    });
 
-                                let exit_ok = {
+                                    if let Some(out) = stdout {
+                                        for line in BufReader::new(out).lines().flatten() {
+                                            if let Some(fp) = line.strip_prefix("GETTUBE_FILE:") {
+                                                let trimmed = fp.trim();
+                                                if !trimmed.is_empty() {
+                                                    final_filepath = Some(PathBuf::from(trimmed));
+                                                }
+                                            } else if let Some((pct, spd)) =
+                                                parse_progress_line(&line)
+                                            {
+                                                let mut s = state.lock().unwrap();
+                                                set_status(
+                                                    &mut s,
+                                                    &target,
+                                                    "Downloading",
+                                                    Some(pct),
+                                                    Some(spd),
+                                                );
+                                            } else {
+                                                let mut s = state.lock().unwrap();
+                                                s.logs.push(line);
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                    }
+
+                                    if let Some(eh) = err_handle {
+                                        let _ = eh.join();
+                                    }
+
                                     let mut s = state.lock().unwrap();
                                     if let Some(mut c) = s.active_children.remove(&worker_id) {
                                         c.wait().map(|st| st.success()).unwrap_or(false)
                                     } else {
                                         false
                                     }
-                                };
+                                }
+                                Err(e) => {
+                                    let mut s = state.lock().unwrap();
+                                    s.logs.push(format!("[Error] {e}"));
+                                    false
+                                }
+                            };
 
-                                let mut s = state.lock().unwrap();
-                                if pause_flag.load(Ordering::SeqCst) {
-                                    set_status(&mut s, &target, "Paused", None, Some("-".to_string()));
-                                } else if cancel_flag.load(Ordering::SeqCst) {
-                                    set_status(&mut s, &target, "Cancelled", None, Some("-".to_string()));
-                                } else if exit_ok {
-                                    // Verify file exists with size > 0 before recording in archive
-                                    if use_archive && !vid_id.is_empty() {
-                                        if mark_as_archived(
-                                            &archive_path,
-                                            &vid_id,
-                                            final_filepath.as_deref(),
-                                        ) {
-                                            archived_ids.lock().unwrap().insert(vid_id);
-                                        }
-                                    }
-                                    set_status(&mut s, &target, "Done", Some(1.0), Some("-".to_string()));
-                                } else {
-                                    failures.fetch_add(1, Ordering::SeqCst);
-                                    set_status(&mut s, &target, "Failed", None, Some("-".to_string()));
+                            if attempt_ok
+                                || cancel_flag.load(Ordering::SeqCst)
+                                || pause_flag.load(Ordering::SeqCst)
+                            {
+                                exit_ok = attempt_ok;
+                                break;
+                            }
+
+                            if Instant::now() < retry_deadline {
+                                {
+                                    let mut s = state.lock().unwrap();
+                                    set_status(
+                                        &mut s,
+                                        &target,
+                                        "Retrying...",
+                                        None,
+                                        Some("-".to_string()),
+                                    );
+                                }
+                                ctx.request_repaint();
+                                thread::sleep(Duration::from_millis(500));
+                            } else {
+                                exit_ok = false;
+                                break;
+                            }
+                        }
+
+                        monitor_stop.store(true, Ordering::SeqCst);
+                        if let Some(h) = monitor_handle {
+                            let _ = h.join();
+                        }
+
+                        let mut s = state.lock().unwrap();
+                        if pause_flag.load(Ordering::SeqCst) {
+                            set_status(&mut s, &target, "Paused", None, Some("-".to_string()));
+                        } else if cancel_flag.load(Ordering::SeqCst) {
+                            set_status(&mut s, &target, "Cancelled", None, Some("-".to_string()));
+                        } else if exit_ok {
+                            if use_archive && !vid_id.is_empty() {
+                                if mark_as_archived(
+                                    &archive_path,
+                                    &vid_id,
+                                    final_filepath.as_deref(),
+                                ) {
+                                    archived_ids.lock().unwrap().insert(vid_id);
                                 }
                             }
-                            Err(e) => {
-                                monitor_stop.store(true, Ordering::SeqCst);
-                                if let Some(h) = monitor_handle {
-                                    let _ = h.join();
-                                }
-                                failures.fetch_add(1, Ordering::SeqCst);
-                                let mut s = state.lock().unwrap();
-                                s.logs.push(format!("[Error] {e}"));
-                                set_status(&mut s, &target, "Failed", None, Some("-".to_string()));
-                            }
+                            set_status(&mut s, &target, "Done", Some(1.0), Some("-".to_string()));
+                        } else {
+                            failures.fetch_add(1, Ordering::SeqCst);
+                            set_status(&mut s, &target, "Failed", None, Some("-".to_string()));
                         }
                         ctx.request_repaint();
                     }
@@ -1818,11 +1939,12 @@ impl eframe::App for GetTubeApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.url)
                             .desired_width(input_w)
-                            .hint_text("Paste a YouTube URL here..."),
+                            .hint_text("Paste sa YouTube URL here..."),
                     );
-                    if resp.changed() {
+                    if resp.changed() || text_context_menu(&resp, &mut self.url) {
                         self.auto_detect_mode();
                     }
+
                     if ui.button("Paste").clicked() {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             if let Ok(text) = cb.get_text() {
@@ -1859,7 +1981,9 @@ impl eframe::App for GetTubeApp {
                 ui.horizontal(|ui| {
                     ui.label("Save To:");
                     let dir_w = (ui.available_width() - 185.0).max(180.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.save_dir).desired_width(dir_w));
+                    let dir_resp = ui.add(egui::TextEdit::singleline(&mut self.save_dir).desired_width(dir_w));
+                    text_context_menu(&dir_resp, &mut self.save_dir);
+
                     if ui.button("Browse...").clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             self.save_dir = folder.to_string_lossy().to_string();
@@ -1912,17 +2036,41 @@ impl eframe::App for GetTubeApp {
                         }
 
                         ui.label("Cookies:");
-                        egui::ComboBox::from_id_salt("cookies_cb")
-                            .selected_text(&self.cookies_browser)
-                            .show_ui(ui, |ui| {
-                                for c in ["None", "firefox", "chrome", "brave", "edge"] {
-                                    ui.selectable_value(
-                                        &mut self.cookies_browser,
-                                        c.to_string(),
-                                        c,
-                                    );
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("cookies_cb")
+                                .selected_text(&self.cookies_browser)
+                                .show_ui(ui, |ui| {
+                                    for c in [
+                                        "None",
+                                        "cookies.txt",
+                                        "firefox",
+                                        "chrome",
+                                        "brave",
+                                        "edge",
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.cookies_browser,
+                                            c.to_string(),
+                                            c,
+                                        );
+                                    }
+                                });
+                            if self.cookies_browser == "cookies.txt" {
+                                let btn_lbl = if self.cookies_file.is_empty() {
+                                    "Browse..."
+                                } else {
+                                    "Loaded ✔"
+                                };
+                                if ui.button(btn_lbl).on_hover_text(&self.cookies_file).clicked() {
+                                    if let Some(file) = rfd::FileDialog::new()
+                                        .add_filter("Cookies", &["txt"])
+                                        .pick_file()
+                                    {
+                                        self.cookies_file = file.to_string_lossy().to_string();
+                                    }
                                 }
-                            });
+                            }
+                        });
                         ui.end_row();
 
                         ui.label("Parallel:");
@@ -1937,6 +2085,9 @@ impl eframe::App for GetTubeApp {
                                 .desired_width(120.0)
                                 .hint_text("e.g. 1-5,8"),
                         );
+                        if items_resp.changed() || text_context_menu(&items_resp, &mut self.items_range) {
+                            self.apply_items_range();
+                        }
                         if items_resp.changed() {
                             self.apply_items_range();
                         }
@@ -2088,7 +2239,6 @@ impl eframe::App for GetTubeApp {
 
                                 if !s.playlists.is_empty() {
                                     for (pi, pl) in s.playlists.iter_mut().enumerate() {
-                                        // Parent playlist row
                                         ui.horizontal(|ui| {
                                             let arrow = if pl.expanded { "▼" } else { "▶" };
                                             if ui.small_button(arrow).clicked() {
@@ -2142,7 +2292,6 @@ impl eframe::App for GetTubeApp {
                                         ui.label(&pl.status);
                                         ui.end_row();
 
-                                        // Expanded child video rows
                                         if pl.expanded {
                                             if pl.loading {
                                                 ui.label("");
