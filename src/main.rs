@@ -1,13 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use unicode_bidi::BidiInfo;
 
 #[cfg(target_os = "windows")]
@@ -17,6 +19,7 @@ use std::os::windows::process::CommandExt;
 struct DownloadRow {
     index: usize,
     selected: bool,
+    id: String,
     title: String,
     display_title: String,
     url: String,
@@ -68,7 +71,7 @@ struct SharedState {
     playlists: Vec<PlaylistGroup>,
     downloading: bool,
     paused: bool,
-    active_child: Option<Child>,
+    active_children: HashMap<usize, Child>,
     fonts_dirty: bool,
 }
 
@@ -88,6 +91,34 @@ impl SharedState {
                 .filter(|r| r.selected)
                 .map(|r| r.est_bytes)
                 .sum()
+        }
+    }
+
+    fn are_all_selected(&self) -> bool {
+        if !self.playlists.is_empty() {
+            self.playlists.iter().all(|pl| {
+                if pl.loaded && !pl.videos.is_empty() {
+                    pl.videos.iter().all(|v| v.selected)
+                } else {
+                    pl.selected
+                }
+            })
+        } else if !self.rows.is_empty() {
+            self.rows.iter().all(|r| r.selected)
+        } else {
+            false
+        }
+    }
+
+    fn set_all_selected(&mut self, sel: bool) {
+        for pl in &mut self.playlists {
+            pl.selected = sel;
+            for v in &mut pl.videos {
+                v.selected = sel;
+            }
+        }
+        for r in &mut self.rows {
+            r.selected = sel;
         }
     }
 }
@@ -178,7 +209,7 @@ fn has_binary(name: &str) -> bool {
 }
 
 fn open_folder(path: &str) {
-    let _ = std::fs::create_dir_all(path);
+    let _ = fs::create_dir_all(path);
     #[cfg(target_os = "windows")]
     {
         let _ = Command::new("explorer").arg(path).spawn();
@@ -200,6 +231,72 @@ fn is_channel_url(url: &str) -> bool {
 fn is_playlist_url(url: &str) -> bool {
     let u = url.to_lowercase();
     u.contains("list=") && u.contains("/playlist")
+}
+
+fn extract_video_id(url: &str) -> String {
+    if let Some(pos) = url.find("v=") {
+        let rest = &url[pos + 2..];
+        return rest.split('&').next().unwrap_or("").to_string();
+    }
+    if let Some(pos) = url.find("youtu.be/") {
+        let rest = &url[pos + 9..];
+        return rest.split(&['?', '&', '/'][..]).next().unwrap_or("").to_string();
+    }
+    if let Some(pos) = url.find("/shorts/") {
+        let rest = &url[pos + 8..];
+        return rest.split(&['?', '&', '/'][..]).next().unwrap_or("").to_string();
+    }
+    String::new()
+}
+
+fn load_archive_ids(archive_path: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let Ok(content) = fs::read_to_string(archive_path) {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                ids.insert(parts[1].to_string());
+            } else if let Some(first) = parts.first() {
+                if !first.is_empty() {
+                    ids.insert((*first).to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn mark_as_archived(archive_path: &Path, video_id: &str, downloaded_file: Option<&Path>) -> bool {
+    if video_id.is_empty() {
+        return false;
+    }
+    if let Some(path) = downloaded_file {
+        let valid = fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+        if !valid {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(archive_path) {
+        let _ = writeln!(file, "youtube {video_id}");
+        return true;
+    }
+    false
+}
+
+fn dir_total_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
 }
 
 fn parse_index_ranges(spec: &str) -> HashSet<usize> {
@@ -238,6 +335,20 @@ fn fmt_bytes(bytes: u64) -> String {
     "—".to_string()
 }
 
+fn fmt_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec <= 0.0 || !bytes_per_sec.is_finite() {
+        return "-".to_string();
+    }
+    let mut b = bytes_per_sec;
+    for unit in ["B/s", "KiB/s", "MiB/s", "GiB/s"] {
+        if b < 1024.0 || unit == "GiB/s" {
+            return format!("{b:.1} {unit}");
+        }
+        b /= 1024.0;
+    }
+    "-".to_string()
+}
+
 fn estimate_bytes(duration_sec: f64, quality: &str, audio_only: bool) -> u64 {
     if duration_sec <= 0.0 {
         return 0;
@@ -260,7 +371,31 @@ fn estimate_bytes(duration_sec: f64, quality: &str, audio_only: bool) -> u64 {
 }
 
 fn parse_progress_line(line: &str) -> Option<(f32, String)> {
-    // Example: [download]  45.2% of ~120.50MiB at  3.25MiB/s ETA 00:15
+    if let Some(rest) = line.strip_prefix("GETTUBE_PROG|") {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() >= 4 {
+            let dl = parts[0].trim().parse::<f64>().unwrap_or(0.0);
+            let tot = parts[1]
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|&v| v > 0.0)
+                .or_else(|| parts[2].trim().parse::<f64>().ok().filter(|&v| v > 0.0))
+                .unwrap_or(0.0);
+            let pct = if tot > 0.0 {
+                (dl / tot) as f32
+            } else {
+                0.0
+            };
+            let spd = parts[3]
+                .trim()
+                .parse::<f64>()
+                .map(fmt_speed)
+                .unwrap_or_else(|_| "-".to_string());
+            return Some((pct.clamp(0.0, 1.0), spd));
+        }
+    }
+
     if !line.contains("[download]") || !line.contains('%') {
         return None;
     }
@@ -277,8 +412,23 @@ fn parse_progress_line(line: &str) -> Option<(f32, String)> {
     Some((pct.clamp(0.0, 1.0), speed))
 }
 
+fn strip_bidi_controls(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
 fn sanitize_folder_name(name: &str) -> String {
-    name.chars()
+    strip_bidi_controls(name)
+        .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             _ => c,
@@ -288,13 +438,44 @@ fn sanitize_folder_name(name: &str) -> String {
         .to_string()
 }
 
+fn update_parent_playlist_stats(s: &mut SharedState, pi: usize, active_speed: Option<String>) {
+    if let Some(pl) = s.playlists.get_mut(pi) {
+        let sel_videos: Vec<&DownloadRow> = pl.videos.iter().filter(|v| v.selected).collect();
+        if !sel_videos.is_empty() {
+            let sum_prog: f32 = sel_videos.iter().map(|v| v.progress).sum();
+            pl.progress = (sum_prog / sel_videos.len() as f32).clamp(0.0, 1.0);
+            let done_cnt = sel_videos
+                .iter()
+                .filter(|v| v.status == "Done" || v.status == "Skipped")
+                .count();
+            let fail_cnt = sel_videos.iter().filter(|v| v.status == "Failed").count();
+            let dl_cnt = sel_videos
+                .iter()
+                .filter(|v| v.status == "Downloading")
+                .count();
+            if dl_cnt > 0 {
+                pl.status = format!("Downloading ({}/{})", done_cnt + dl_cnt, sel_videos.len());
+            } else if done_cnt == sel_videos.len() {
+                pl.status = "Done".to_string();
+                pl.speed = "-".to_string();
+            } else if fail_cnt > 0 && done_cnt + fail_cnt == sel_videos.len() {
+                pl.status = format!("Done ({fail_cnt} failed)");
+                pl.speed = "-".to_string();
+            }
+        }
+        if let Some(sp) = active_speed {
+            pl.speed = sp;
+        }
+    }
+}
+
 fn fetch_single_playlist_entries(
     pl_url: &str,
     pl_selected: bool,
     quality: &str,
     audio_only: bool,
     cookies: &str,
-) -> Result<Vec<DownloadRow>, String> {
+) -> Result<(String, Vec<DownloadRow>), String> {
     let mut cmd = build_command("yt-dlp");
     cmd.args([
         "--flat-playlist",
@@ -315,6 +496,7 @@ fn fetch_single_playlist_entries(
     let json = serde_json::from_str::<serde_json::Value>(stdout.trim())
         .map_err(|_| String::from_utf8_lossy(&out.stderr).trim().to_string())?;
 
+    let pl_title = json["title"].as_str().unwrap_or("Playlist").to_string();
     let mut loaded_videos = Vec::new();
     if let Some(entries) = json["entries"].as_array() {
         for e in entries {
@@ -324,7 +506,7 @@ fn fetch_single_playlist_entries(
             let idx = loaded_videos.len() + 1;
             let title = e["title"].as_str().unwrap_or("Untitled").to_string();
             let display_title = format_display_text(&title);
-            let id = e["id"].as_str().unwrap_or("");
+            let id = e["id"].as_str().unwrap_or("").to_string();
             let mut item_url = e["url"]
                 .as_str()
                 .or(e["webpage_url"].as_str())
@@ -333,11 +515,17 @@ fn fetch_single_playlist_entries(
             if !item_url.starts_with("http") && !id.is_empty() {
                 item_url = format!("https://www.youtube.com/watch?v={id}");
             }
+            let final_id = if id.is_empty() {
+                extract_video_id(&item_url)
+            } else {
+                id
+            };
             let dur = e["duration"].as_f64().unwrap_or(0.0);
             let est_bytes = estimate_bytes(dur, quality, audio_only);
             loaded_videos.push(DownloadRow {
                 index: idx,
                 selected: pl_selected,
+                id: final_id,
                 title,
                 display_title,
                 url: item_url,
@@ -350,7 +538,7 @@ fn fetch_single_playlist_entries(
             });
         }
     }
-    Ok(loaded_videos)
+    Ok((pl_title, loaded_videos))
 }
 
 // ── Arabic Shaping, BiDi & On-Demand Font Loading ────────────────────────────
@@ -372,7 +560,6 @@ fn is_cjk_char(c: char) -> bool {
     )
 }
 
-// Returns (isolated, final, initial, medial). '\0' indicates the form does not exist.
 fn arabic_forms(c: char) -> Option<(char, char, char, char)> {
     match c {
         '\u{0621}' => Some(('\u{FE80}', '\0', '\0', '\0')),
@@ -499,7 +686,7 @@ fn init_base_fonts(ctx: &egui::Context) -> egui::FontDefinitions {
     ];
 
     for path in base_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(bytes) = fs::read(path) {
             fonts
                 .font_data
                 .insert("os_base".to_owned(), egui::FontData::from_owned(bytes));
@@ -536,7 +723,7 @@ fn ensure_fonts_for_text(
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
         ];
         for path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(bytes) = fs::read(path) {
                 fonts
                     .font_data
                     .insert("lazy_arabic".to_owned(), egui::FontData::from_owned(bytes));
@@ -565,7 +752,7 @@ fn ensure_fonts_for_text(
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         ];
         for path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(bytes) = fs::read(path) {
                 fonts
                     .font_data
                     .insert("lazy_cjk".to_owned(), egui::FontData::from_owned(bytes));
@@ -624,11 +811,19 @@ impl GetTubeApp {
         for row in &mut s.rows {
             row.selected = spec.is_empty() || selected_set.contains(&row.index);
         }
-        for pl in &mut s.playlists {
-            let sel = spec.is_empty() || selected_set.contains(&pl.index);
-            pl.selected = sel;
+        if s.playlists.len() == 1 && s.playlists[0].loaded {
+            let pl = &mut s.playlists[0];
             for v in &mut pl.videos {
-                v.selected = sel;
+                v.selected = spec.is_empty() || selected_set.contains(&v.index);
+            }
+            pl.selected = pl.videos.iter().all(|v| v.selected);
+        } else {
+            for pl in &mut s.playlists {
+                let sel = spec.is_empty() || selected_set.contains(&pl.index);
+                pl.selected = sel;
+                for v in &mut pl.videos {
+                    v.selected = sel;
+                }
             }
         }
     }
@@ -664,7 +859,7 @@ impl GetTubeApp {
 
             let mut s = state.lock().unwrap();
             match res {
-                Ok(videos) => {
+                Ok((_title, videos)) => {
                     let sum: u64 = videos.iter().map(|v| v.est_bytes).sum();
                     if let Some(pl) = s.playlists.get_mut(pl_idx) {
                         pl.loading = false;
@@ -710,8 +905,58 @@ impl GetTubeApp {
 
         thread::spawn(move || {
             let is_ch = mode == "channel" || is_channel_url(&raw_url);
+            let is_pl = !is_ch && (mode == "playlist" || is_playlist_url(&raw_url));
 
-            // Channel playlists view: fetch playlists first, then auto-fetch each playlist's details in background
+            // Unified Playlist mode: single collapsible parent PlaylistGroup
+            if is_pl {
+                let res =
+                    fetch_single_playlist_entries(&raw_url, true, &quality, audio_only, &cookies);
+                if preview_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                let mut s = state.lock().unwrap();
+                match res {
+                    Ok((pl_title, videos)) if !videos.is_empty() => {
+                        let count = videos.len();
+                        let sum: u64 = videos.iter().map(|v| v.est_bytes).sum();
+                        let display_title = format_display_text(&pl_title);
+                        s.rows.clear();
+                        s.playlists = vec![PlaylistGroup {
+                            index: 1,
+                            selected: true,
+                            title: pl_title,
+                            display_title,
+                            url: raw_url.clone(),
+                            expanded: false,
+                            loading: false,
+                            loaded: true,
+                            est_bytes: sum,
+                            progress: 0.0,
+                            speed: "-".to_string(),
+                            status: "Ready".to_string(),
+                            videos,
+                        }];
+                        s.channel_badge.clear();
+                        s.display_channel_badge.clear();
+                        s.fonts_dirty = true;
+                        s.status = format!("Preview ready (1 playlist, {count} video(s))");
+                        s.logs
+                            .push(format!("[Preview] Loaded playlist with {count} video(s)."));
+                    }
+                    Ok(_) => {
+                        s.status = "No videos found in playlist".to_string();
+                        s.logs.push("[Error] Playlist returned no videos.".to_string());
+                    }
+                    Err(err_msg) => {
+                        s.status = "Preview failed (check Events)".to_string();
+                        s.logs.push(format!("[Error] {err_msg}"));
+                    }
+                }
+                ctx.request_repaint();
+                return;
+            }
+
+            // Channel playlists view: fetch playlists first, then auto-fetch each playlist's details
             if is_ch && ch_type == "playlists" {
                 let base = raw_url.trim_end_matches('/');
                 let pl_tab_url = format!("{base}/playlists");
@@ -815,7 +1060,6 @@ impl GetTubeApp {
                 }
                 ctx.request_repaint();
 
-                // Background auto-fetch of video counts & estimated sizes for every playlist
                 for pi in 0..pl_count {
                     if preview_gen.load(Ordering::SeqCst) != my_gen {
                         break;
@@ -848,10 +1092,9 @@ impl GetTubeApp {
 
                     let mut s = state.lock().unwrap();
                     match res {
-                        Ok(videos) => {
+                        Ok((_t, videos)) => {
                             let sum: u64 = videos.iter().map(|v| v.est_bytes).sum();
                             if let Some(pl) = s.playlists.get_mut(pi) {
-                                // Respect any selection toggle made while loading
                                 let current_sel = pl.selected;
                                 let mut vids = videos;
                                 for v in &mut vids {
@@ -879,7 +1122,7 @@ impl GetTubeApp {
                 return;
             }
 
-            // Standard flat view (video, single playlist, or channel videos/shorts/all)
+            // Standard flat view (single video, or channel videos/shorts/all)
             let mut target_urls: Vec<String> = Vec::new();
             if is_ch {
                 let base = raw_url.trim_end_matches('/').to_string();
@@ -939,7 +1182,7 @@ impl GetTubeApp {
                                     let title =
                                         e["title"].as_str().unwrap_or("Untitled").to_string();
                                     let display_title = format_display_text(&title);
-                                    let id = e["id"].as_str().unwrap_or("");
+                                    let id = e["id"].as_str().unwrap_or("").to_string();
                                     let mut item_url = e["url"]
                                         .as_str()
                                         .or(e["webpage_url"].as_str())
@@ -948,11 +1191,17 @@ impl GetTubeApp {
                                     if !item_url.starts_with("http") && !id.is_empty() {
                                         item_url = format!("https://www.youtube.com/watch?v={id}");
                                     }
+                                    let final_id = if id.is_empty() {
+                                        extract_video_id(&item_url)
+                                    } else {
+                                        id
+                                    };
                                     let dur = e["duration"].as_f64().unwrap_or(0.0);
                                     let est_bytes = estimate_bytes(dur, &quality, audio_only);
                                     collected.push(DownloadRow {
                                         index: idx,
                                         selected: true,
+                                        id: final_id,
                                         title,
                                         display_title,
                                         url: item_url,
@@ -967,6 +1216,10 @@ impl GetTubeApp {
                             } else {
                                 let title = json["title"].as_str().unwrap_or("Video").to_string();
                                 let display_title = format_display_text(&title);
+                                let id = json["id"]
+                                    .as_str()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| extract_video_id(&raw_url));
                                 let dur = json["duration"].as_f64().unwrap_or(0.0);
                                 let exact = json["filesize"]
                                     .as_u64()
@@ -975,6 +1228,7 @@ impl GetTubeApp {
                                 collected.push(DownloadRow {
                                     index: 1,
                                     selected: true,
+                                    id,
                                     title,
                                     display_title,
                                     url: raw_url.clone(),
@@ -1029,7 +1283,7 @@ impl GetTubeApp {
             self.cancel_flag.store(true, Ordering::SeqCst);
         }
         let mut s = self.state.lock().unwrap();
-        if let Some(ref mut child) = s.active_child {
+        for child in s.active_children.values_mut() {
             let _ = child.kill();
         }
         s.paused = is_pause;
@@ -1049,7 +1303,7 @@ impl GetTubeApp {
         self.cancel_flag.store(false, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
 
-        let save_dir = self.save_dir.clone();
+        let save_dir = strip_bidi_controls(self.save_dir.trim());
         let quality = self.quality.clone();
         let audio_only = self.audio_only;
         let number_files = self.number_files;
@@ -1057,6 +1311,7 @@ impl GetTubeApp {
         let embed_cover = self.embed_cover;
         let use_archive = self.use_archive;
         let create_subfolders = self.create_subfolders;
+        let parallel = self.parallel.max(1);
         let connections = self.connections;
         let cookies = self.cookies_browser.clone();
         let mode = self.mode.clone();
@@ -1065,7 +1320,8 @@ impl GetTubeApp {
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let pause_flag = Arc::clone(&self.pause_flag);
 
-        let jobs_list: Vec<(JobTarget, String, String, usize)> = {
+        // (target, url, video_id, pl_folder, item_num, est_bytes)
+        let jobs_list: Vec<(JobTarget, String, String, String, usize, u64)> = {
             let mut s = state.lock().unwrap();
             s.downloading = true;
             s.paused = false;
@@ -1077,12 +1333,14 @@ impl GetTubeApp {
                     let pl_folder = sanitize_folder_name(&pl.title);
                     if pl.loaded {
                         for (vi, v) in pl.videos.iter().enumerate() {
-                            if v.selected && v.status != "Done" {
+                            if v.selected && v.status != "Done" && v.status != "Skipped" {
                                 list.push((
                                     JobTarget::PlaylistVideo(pi, vi),
                                     v.url.clone(),
+                                    v.id.clone(),
                                     pl_folder.clone(),
                                     v.index,
+                                    v.est_bytes,
                                 ));
                             }
                         }
@@ -1090,8 +1348,10 @@ impl GetTubeApp {
                         list.push((
                             JobTarget::WholePlaylist(pi),
                             pl.url.clone(),
+                            String::new(),
                             pl_folder,
                             pl.index,
+                            pl.est_bytes,
                         ));
                     }
                 }
@@ -1101,6 +1361,7 @@ impl GetTubeApp {
                     s.rows.push(DownloadRow {
                         index: 1,
                         selected: true,
+                        id: extract_video_id(&raw_url),
                         title: raw_url.clone(),
                         display_title: raw_url.clone(),
                         url: raw_url.clone(),
@@ -1115,209 +1376,395 @@ impl GetTubeApp {
                 s.rows
                     .iter()
                     .enumerate()
-                    .filter(|(_, r)| r.selected && r.status != "Done")
-                    .map(|(i, r)| (JobTarget::FlatRow(i), r.url.clone(), String::new(), r.index))
+                    .filter(|(_, r)| r.selected && r.status != "Done" && r.status != "Skipped")
+                    .map(|(i, r)| {
+                        (
+                            JobTarget::FlatRow(i),
+                            r.url.clone(),
+                            r.id.clone(),
+                            String::new(),
+                            r.index,
+                            r.est_bytes,
+                        )
+                    })
                     .collect()
             }
         };
 
         thread::spawn(move || {
-            let _ = std::fs::create_dir_all(&save_dir);
-            let use_aria2 = connections > 1 && has_binary("aria2c");
-            let mut failures = 0usize;
+            let base_save_path = PathBuf::from(&save_dir);
+            let _ = fs::create_dir_all(&base_save_path);
+            let archive_path = base_save_path.join(".gettube_archive.txt");
+            let archived_ids = Arc::new(Mutex::new(if use_archive {
+                load_archive_ids(&archive_path)
+            } else {
+                HashSet::new()
+            }));
 
-            let set_status = |s: &mut SharedState,
-                              target: &JobTarget,
-                              st: &str,
-                              prog: Option<f32>,
-                              spd: Option<String>| {
-                match *target {
-                    JobTarget::FlatRow(i) => {
-                        if let Some(r) = s.rows.get_mut(i) {
-                            r.status = st.to_string();
-                            if let Some(p) = prog {
-                                r.progress = p;
-                            }
-                            if let Some(sp) = spd {
-                                r.speed = sp;
-                            }
-                        }
-                    }
-                    JobTarget::PlaylistVideo(pi, vi) => {
-                        if let Some(v) = s.playlists.get_mut(pi).and_then(|p| p.videos.get_mut(vi))
-                        {
-                            v.status = st.to_string();
-                            if let Some(p) = prog {
-                                v.progress = p;
-                            }
-                            if let Some(sp) = spd {
-                                v.speed = sp;
-                            }
-                        }
-                    }
-                    JobTarget::WholePlaylist(pi) => {
-                        if let Some(p) = s.playlists.get_mut(pi) {
-                            p.status = st.to_string();
-                            if let Some(pr) = prog {
-                                p.progress = pr;
-                            }
-                            if let Some(sp) = spd {
-                                p.speed = sp;
-                            }
-                        }
-                    }
-                }
-            };
+            let aria2_available = connections > 1 && has_binary("aria2c");
+            let failures = Arc::new(AtomicUsize::new(0));
+            let worker_count = parallel.min(jobs_list.len()).max(1);
+            let queue = Arc::new(Mutex::new(VecDeque::from(jobs_list)));
 
-            for (target, item_url, pl_folder, item_num) in jobs_list {
-                if cancel_flag.load(Ordering::SeqCst) || pause_flag.load(Ordering::SeqCst) {
-                    break;
-                }
+            let mut handles = Vec::with_capacity(worker_count);
 
-                {
-                    let mut s = state.lock().unwrap();
-                    set_status(&mut s, &target, "Downloading", None, None);
-                }
-                ctx.request_repaint();
+            for worker_id in 0..worker_count {
+                let queue = Arc::clone(&queue);
+                let state = Arc::clone(&state);
+                let cancel_flag = Arc::clone(&cancel_flag);
+                let pause_flag = Arc::clone(&pause_flag);
+                let archived_ids = Arc::clone(&archived_ids);
+                let failures = Arc::clone(&failures);
+                let ctx = ctx.clone();
+                let base_save_path = base_save_path.clone();
+                let archive_path = archive_path.clone();
+                let quality = quality.clone();
+                let cookies = cookies.clone();
+                let mode = mode.clone();
 
-                let mut cmd = build_command("yt-dlp");
-                cmd.args(["--newline", "--continue", "--ignore-errors"]);
-                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-                if audio_only {
-                    cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
-                } else {
-                    let fmt = match quality.as_str() {
-                        "best" => "bestvideo+bestaudio/best".to_string(),
-                        "worst" => "worstvideo+worstaudio/worst".to_string(),
-                        q => format!("bestvideo[height<={q}]+bestaudio/best[height<={q}]/best"),
-                    };
-                    cmd.args(["-f", &fmt, "--merge-output-format", "mp4"]);
-                }
-
-                if embed_cover {
-                    cmd.arg("--embed-thumbnail");
-                }
-                if save_desc {
-                    cmd.arg("--write-description");
-                }
-                if use_archive {
-                    let arch = PathBuf::from(&save_dir).join(".gettube_archive.txt");
-                    cmd.args(["--download-archive", &arch.to_string_lossy()]);
-                }
-                if cookies != "None" {
-                    cmd.args(["--cookies-from-browser", &cookies]);
-                }
-                if use_aria2 {
-                    cmd.args([
-                        "--downloader",
-                        "aria2c",
-                        "--downloader-args",
-                        &format!("aria2c:-c -x {connections} -s {connections} -k 1M"),
-                    ]);
-                }
-
-                let subdir = if create_subfolders {
-                    if !pl_folder.is_empty() {
-                        format!("{pl_folder}/")
-                    } else if mode != "video" {
-                        "%(playlist_title,channel|Downloads)s/".to_string()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
-
-                let out_tmpl = match target {
-                    JobTarget::WholePlaylist(_) => {
-                        if number_files {
-                            format!(
-                                "{save_dir}/{subdir}%(playlist_index&{{:02d}} - |)s%(title)s.%(ext)s"
-                            )
-                        } else {
-                            format!("{save_dir}/{subdir}%(title)s.%(ext)s")
-                        }
-                    }
-                    _ => {
-                        let prefix = if number_files {
-                            format!("{:02} - ", item_num)
-                        } else {
-                            String::new()
-                        };
-                        format!("{save_dir}/{subdir}{prefix}%(title)s.%(ext)s")
-                    }
-                };
-                cmd.args(["-o", &out_tmpl, &item_url]);
-
-                match cmd.spawn() {
-                    Ok(mut child) => {
-                        let stdout = child.stdout.take();
-                        {
-                            let mut s = state.lock().unwrap();
-                            s.active_child = Some(child);
-                        }
-
-                        if let Some(out) = stdout {
-                            for line in BufReader::new(out).lines().flatten() {
-                                if let Some((pct, spd)) = parse_progress_line(&line) {
-                                    let mut s = state.lock().unwrap();
-                                    set_status(
-                                        &mut s,
-                                        &target,
-                                        "Downloading",
-                                        Some(pct),
-                                        Some(spd),
-                                    );
-                                } else {
-                                    let mut s = state.lock().unwrap();
-                                    s.logs.push(line);
+                handles.push(thread::spawn(move || {
+                    let set_status = |s: &mut SharedState,
+                                      target: &JobTarget,
+                                      st: &str,
+                                      prog: Option<f32>,
+                                      spd: Option<String>| {
+                        match *target {
+                            JobTarget::FlatRow(i) => {
+                                if let Some(r) = s.rows.get_mut(i) {
+                                    r.status = st.to_string();
+                                    if let Some(p) = prog {
+                                        r.progress = p;
+                                    }
+                                    if let Some(sp) = spd {
+                                        r.speed = sp;
+                                    }
                                 }
-                                ctx.request_repaint();
+                            }
+                            JobTarget::PlaylistVideo(pi, vi) => {
+                                let spd_clone = spd.clone();
+                                if let Some(v) =
+                                    s.playlists.get_mut(pi).and_then(|p| p.videos.get_mut(vi))
+                                {
+                                    v.status = st.to_string();
+                                    if let Some(p) = prog {
+                                        v.progress = p;
+                                    }
+                                    if let Some(sp) = spd {
+                                        v.speed = sp;
+                                    }
+                                }
+                                update_parent_playlist_stats(s, pi, spd_clone);
+                            }
+                            JobTarget::WholePlaylist(pi) => {
+                                if let Some(p) = s.playlists.get_mut(pi) {
+                                    p.status = st.to_string();
+                                    if let Some(pr) = prog {
+                                        p.progress = pr;
+                                    }
+                                    if let Some(sp) = spd {
+                                        p.speed = sp;
+                                    }
+                                }
                             }
                         }
+                    };
 
-                        let exit_ok = {
-                            let mut s = state.lock().unwrap();
-                            if let Some(mut c) = s.active_child.take() {
-                                c.wait().map(|st| st.success()).unwrap_or(false)
-                            } else {
-                                false
-                            }
+                    loop {
+                        if cancel_flag.load(Ordering::SeqCst) || pause_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let next_job = queue.lock().unwrap().pop_front();
+                        let Some((target, item_url, video_id, pl_folder, item_num, est_bytes)) =
+                            next_job
+                        else {
+                            break;
                         };
 
-                        let mut s = state.lock().unwrap();
-                        if pause_flag.load(Ordering::SeqCst) {
-                            set_status(&mut s, &target, "Paused", None, None);
-                        } else if cancel_flag.load(Ordering::SeqCst) {
-                            set_status(&mut s, &target, "Cancelled", None, None);
-                        } else if exit_ok {
-                            set_status(&mut s, &target, "Done", Some(1.0), None);
+                        let vid_id = if video_id.is_empty() {
+                            extract_video_id(&item_url)
                         } else {
-                            failures += 1;
-                            set_status(&mut s, &target, "Failed", None, None);
+                            video_id
+                        };
+
+                        // Manual archive check before starting download
+                        if use_archive
+                            && !vid_id.is_empty()
+                            && archived_ids.lock().unwrap().contains(&vid_id)
+                        {
+                            let mut s = state.lock().unwrap();
+                            set_status(&mut s, &target, "Skipped", Some(1.0), Some("-".to_string()));
+                            s.logs
+                                .push(format!("[Archive] Skipped already downloaded: {vid_id}"));
+                            ctx.request_repaint();
+                            continue;
                         }
+
+                        {
+                            let mut s = state.lock().unwrap();
+                            set_status(&mut s, &target, "Downloading", None, None);
+                        }
+                        ctx.request_repaint();
+
+                        let target_dir = if create_subfolders && !pl_folder.is_empty() {
+                            let p = base_save_path.join(&pl_folder);
+                            let _ = fs::create_dir_all(&p);
+                            p
+                        } else {
+                            base_save_path.clone()
+                        };
+
+                        // Auto-disable aria2c for Audio Only or Non-ASCII paths (Arabic, etc.)
+                        let path_is_ascii = target_dir.to_string_lossy().is_ascii();
+                        let use_aria2_here = aria2_available && !audio_only && path_is_ascii;
+
+                        let mut cmd = build_command("yt-dlp");
+                        cmd.args([
+                            "--newline",
+                            "--progress",
+                            "--progress-template",
+                            "download:GETTUBE_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+                            "--print",
+                            "after_move:GETTUBE_FILE:%(filepath)s",
+                            "--continue",
+                            "--ignore-errors",
+                        ]);
+                        #[cfg(target_os = "windows")]
+                        cmd.arg("--windows-filenames");
+
+                        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+                        if audio_only {
+                            cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+                        } else {
+                            let fmt = match quality.as_str() {
+                                "best" => "bestvideo+bestaudio/best".to_string(),
+                                "worst" => "worstvideo+worstaudio/worst".to_string(),
+                                q => format!("bestvideo[height<={q}]+bestaudio/best[height<={q}]/best"),
+                            };
+                            cmd.args(["-f", &fmt, "--merge-output-format", "mp4"]);
+                        }
+
+                        if embed_cover {
+                            cmd.arg("--embed-thumbnail");
+                        }
+                        if save_desc {
+                            cmd.arg("--write-description");
+                        }
+                        if cookies != "None" {
+                            cmd.args(["--cookies-from-browser", &cookies]);
+                        }
+                        if use_aria2_here {
+                            cmd.args([
+                                "--downloader",
+                                "aria2c",
+                                "--downloader-args",
+                                &format!("aria2c:-c -x {connections} -s {connections} -k 1M"),
+                            ]);
+                        }
+
+                        let subdir = if create_subfolders && pl_folder.is_empty() && mode != "video"
+                        {
+                            "%(playlist_title,channel|Downloads)s/"
+                        } else {
+                            ""
+                        };
+
+                        let dir_str = target_dir.to_string_lossy();
+                        let out_tmpl = match target {
+                            JobTarget::WholePlaylist(_) => {
+                                if number_files {
+                                    format!(
+                                        "{dir_str}/{subdir}%(playlist_index&{{:02d}} - |)s%(title)s.%(ext)s"
+                                    )
+                                } else {
+                                    format!("{dir_str}/{subdir}%(title)s.%(ext)s")
+                                }
+                            }
+                            _ => {
+                                let prefix = if number_files {
+                                    format!("{:02} - ", item_num)
+                                } else {
+                                    String::new()
+                                };
+                                format!("{dir_str}/{subdir}{prefix}%(title)s.%(ext)s")
+                            }
+                        };
+                        cmd.args(["-o", &out_tmpl, &item_url]);
+
+                        let initial_dir_bytes = dir_total_size(&target_dir);
+                        let monitor_stop = Arc::new(AtomicBool::new(false));
+
+                        // Background 0.5s disk-size & avg-speed monitor when aria2c is active
+                        let monitor_handle = if use_aria2_here {
+                            let m_stop = Arc::clone(&monitor_stop);
+                            let m_state = Arc::clone(&state);
+                            let m_ctx = ctx.clone();
+                            let m_target = target.clone();
+                            let m_dir = target_dir.clone();
+                            Some(thread::spawn(move || {
+                                let start = Instant::now();
+                                while !m_stop.load(Ordering::SeqCst) {
+                                    thread::sleep(Duration::from_millis(500));
+                                    if m_stop.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    let cur_bytes = dir_total_size(&m_dir);
+                                    let dl = cur_bytes.saturating_sub(initial_dir_bytes);
+                                    let elapsed = start.elapsed().as_secs_f64().max(0.1);
+                                    let avg_spd = fmt_speed(dl as f64 / elapsed);
+                                    let prog = if est_bytes > 0 {
+                                        Some(((dl as f64 / est_bytes as f64) as f32).clamp(0.0, 0.99))
+                                    } else {
+                                        None
+                                    };
+                                    {
+                                        let mut s = m_state.lock().unwrap();
+                                        match m_target {
+                                            JobTarget::FlatRow(i) => {
+                                                if let Some(r) = s.rows.get_mut(i) {
+                                                    if let Some(p) = prog {
+                                                        r.progress = p;
+                                                    }
+                                                    r.speed = avg_spd;
+                                                }
+                                            }
+                                            JobTarget::PlaylistVideo(pi, vi) => {
+                                                let sp_clone = avg_spd.clone();
+                                                if let Some(v) = s
+                                                    .playlists
+                                                    .get_mut(pi)
+                                                    .and_then(|p| p.videos.get_mut(vi))
+                                                {
+                                                    if let Some(p) = prog {
+                                                        v.progress = p;
+                                                    }
+                                                    v.speed = avg_spd;
+                                                }
+                                                update_parent_playlist_stats(
+                                                    &mut s,
+                                                    pi,
+                                                    Some(sp_clone),
+                                                );
+                                            }
+                                            JobTarget::WholePlaylist(pi) => {
+                                                if let Some(p) = s.playlists.get_mut(pi) {
+                                                    if let Some(pr) = prog {
+                                                        p.progress = pr;
+                                                    }
+                                                    p.speed = avg_spd;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    m_ctx.request_repaint();
+                                }
+                            }))
+                        } else {
+                            None
+                        };
+
+                        let mut final_filepath: Option<PathBuf> = None;
+
+                        match cmd.spawn() {
+                            Ok(mut child) => {
+                                let stdout = child.stdout.take();
+                                {
+                                    let mut s = state.lock().unwrap();
+                                    s.active_children.insert(worker_id, child);
+                                }
+
+                                if let Some(out) = stdout {
+                                    for line in BufReader::new(out).lines().flatten() {
+                                        if let Some(fp) = line.strip_prefix("GETTUBE_FILE:") {
+                                            let trimmed = fp.trim();
+                                            if !trimmed.is_empty() {
+                                                final_filepath = Some(PathBuf::from(trimmed));
+                                            }
+                                        } else if let Some((pct, spd)) = parse_progress_line(&line)
+                                        {
+                                            let mut s = state.lock().unwrap();
+                                            set_status(
+                                                &mut s,
+                                                &target,
+                                                "Downloading",
+                                                Some(pct),
+                                                Some(spd),
+                                            );
+                                        } else {
+                                            let mut s = state.lock().unwrap();
+                                            s.logs.push(line);
+                                        }
+                                        ctx.request_repaint();
+                                    }
+                                }
+
+                                monitor_stop.store(true, Ordering::SeqCst);
+                                if let Some(h) = monitor_handle {
+                                    let _ = h.join();
+                                }
+
+                                let exit_ok = {
+                                    let mut s = state.lock().unwrap();
+                                    if let Some(mut c) = s.active_children.remove(&worker_id) {
+                                        c.wait().map(|st| st.success()).unwrap_or(false)
+                                    } else {
+                                        false
+                                    }
+                                };
+
+                                let mut s = state.lock().unwrap();
+                                if pause_flag.load(Ordering::SeqCst) {
+                                    set_status(&mut s, &target, "Paused", None, Some("-".to_string()));
+                                } else if cancel_flag.load(Ordering::SeqCst) {
+                                    set_status(&mut s, &target, "Cancelled", None, Some("-".to_string()));
+                                } else if exit_ok {
+                                    // Verify file exists with size > 0 before recording in archive
+                                    if use_archive && !vid_id.is_empty() {
+                                        if mark_as_archived(
+                                            &archive_path,
+                                            &vid_id,
+                                            final_filepath.as_deref(),
+                                        ) {
+                                            archived_ids.lock().unwrap().insert(vid_id);
+                                        }
+                                    }
+                                    set_status(&mut s, &target, "Done", Some(1.0), Some("-".to_string()));
+                                } else {
+                                    failures.fetch_add(1, Ordering::SeqCst);
+                                    set_status(&mut s, &target, "Failed", None, Some("-".to_string()));
+                                }
+                            }
+                            Err(e) => {
+                                monitor_stop.store(true, Ordering::SeqCst);
+                                if let Some(h) = monitor_handle {
+                                    let _ = h.join();
+                                }
+                                failures.fetch_add(1, Ordering::SeqCst);
+                                let mut s = state.lock().unwrap();
+                                s.logs.push(format!("[Error] {e}"));
+                                set_status(&mut s, &target, "Failed", None, Some("-".to_string()));
+                            }
+                        }
+                        ctx.request_repaint();
                     }
-                    Err(e) => {
-                        failures += 1;
-                        let mut s = state.lock().unwrap();
-                        s.logs.push(format!("[Error] {e}"));
-                        set_status(&mut s, &target, "Failed", None, None);
-                    }
-                }
-                ctx.request_repaint();
+                }));
             }
 
+            for h in handles {
+                let _ = h.join();
+            }
+
+            let fail_count = failures.load(Ordering::SeqCst);
             let mut s = state.lock().unwrap();
             s.downloading = false;
             if pause_flag.load(Ordering::SeqCst) {
                 s.status = "Paused".to_string();
             } else if cancel_flag.load(Ordering::SeqCst) {
                 s.status = "Cancelled".to_string();
-            } else if failures == 0 {
+            } else if fail_count == 0 {
                 s.status = "Completed ✔".to_string();
             } else {
-                s.status = format!("Done ({failures} failed)");
+                s.status = format!("Done ({fail_count} failed)");
             }
             ctx.request_repaint();
         });
@@ -1328,7 +1775,6 @@ impl GetTubeApp {
 
 impl eframe::App for GetTubeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Trigger lazy font loading only when new titles arrive
         let pending_text = {
             let mut s = self.state.lock().unwrap();
             if s.fonts_dirty {
@@ -1573,7 +2019,10 @@ impl eframe::App for GetTubeApp {
 
                 ui.add_space(12.0);
                 let status_display = if total_selected_bytes > 0 {
-                    format!("{status_text} — Selected: {}", fmt_bytes(total_selected_bytes))
+                    format!(
+                        "{status_text} — Selected: {}",
+                        fmt_bytes(total_selected_bytes)
+                    )
                 } else {
                     status_text
                 };
@@ -1593,7 +2042,7 @@ impl eframe::App for GetTubeApp {
 
             ui.add_space(6.0);
 
-            // Downloads table (supports expandable Channel Playlists and flat Video rows)
+            // Downloads table
             let table_h = if self.show_events {
                 (ui.available_height() - 165.0).max(120.0)
             } else {
@@ -1608,21 +2057,35 @@ impl eframe::App for GetTubeApp {
                     .auto_shrink([false, false])
                     .max_height(table_h)
                     .show(ui, |ui| {
+                        let mut s = self.state.lock().unwrap();
                         egui::Grid::new("downloads_table")
                             .num_columns(6)
                             .striped(true)
                             .min_col_width(55.0)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
-                                ui.strong("✓ #");
-                                ui.strong("Title");
+                                ui.strong("#");
+                                let all_sel = s.are_all_selected();
+                                let hdr = if all_sel {
+                                    "✓  Title / Playlist"
+                                } else {
+                                    "☐  Title / Playlist"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new(hdr).strong())
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    s.set_all_selected(!all_sel);
+                                }
                                 ui.strong("Info / Size");
                                 ui.strong("Progress");
                                 ui.strong("Speed");
                                 ui.strong("Status");
                                 ui.end_row();
 
-                                let mut s = self.state.lock().unwrap();
                                 if !s.playlists.is_empty() {
                                     for (pi, pl) in s.playlists.iter_mut().enumerate() {
                                         // Parent playlist row
@@ -1648,10 +2111,15 @@ impl eframe::App for GetTubeApp {
                                             }
                                         });
 
+                                        let pl_label = if pl.loaded {
+                                            format!("{} ({})", pl.display_title, pl.videos.len())
+                                        } else {
+                                            pl.display_title.clone()
+                                        };
                                         ui.add_sized(
                                             [title_w, 20.0],
                                             egui::Label::new(
-                                                egui::RichText::new(&pl.display_title).strong(),
+                                                egui::RichText::new(pl_label).strong(),
                                             )
                                                 .truncate(),
                                         );
@@ -1659,11 +2127,7 @@ impl eframe::App for GetTubeApp {
                                         let info = if pl.loading {
                                             "Loading...".to_string()
                                         } else if pl.loaded {
-                                            format!(
-                                                "{} video(s) • {}",
-                                                pl.videos.len(),
-                                                fmt_bytes(pl.est_bytes)
-                                            )
+                                            fmt_bytes(pl.est_bytes)
                                         } else {
                                             "Queued...".to_string()
                                         };
@@ -1694,13 +2158,19 @@ impl eframe::App for GetTubeApp {
                                                 ui.label("");
                                                 ui.end_row();
                                             } else {
+                                                let mut any_changed = false;
                                                 for row in &mut pl.videos {
                                                     ui.horizontal(|ui| {
                                                         ui.add_space(18.0);
-                                                        ui.checkbox(
-                                                            &mut row.selected,
-                                                            format!("#{:02}", row.index),
-                                                        );
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut row.selected,
+                                                                format!("#{:02}", row.index),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            any_changed = true;
+                                                        }
                                                     });
                                                     ui.add_sized(
                                                         [title_w, 20.0],
@@ -1716,6 +2186,10 @@ impl eframe::App for GetTubeApp {
                                                     ui.label(&row.speed);
                                                     ui.label(&row.status);
                                                     ui.end_row();
+                                                }
+                                                if any_changed {
+                                                    pl.selected =
+                                                        pl.videos.iter().all(|v| v.selected);
                                                 }
                                             }
                                         }
@@ -1764,7 +2238,6 @@ impl eframe::App for GetTubeApp {
             }
         });
 
-        // Spawn on-demand playlist fetch if user expanded one before background worker reached it
         if let Some(pi) = playlist_to_load {
             self.fetch_playlist_videos(ctx.clone(), pi);
         }
@@ -1787,7 +2260,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "gettube",
+        "gettube-rs",
         options,
         Box::new(|cc| Ok(Box::new(GetTubeApp::new(cc)))),
     )
