@@ -140,6 +140,7 @@ struct GetTubeApp {
     embed_cover: bool,
     use_archive: bool,
     create_subfolders: bool,
+    force_download: bool,
     show_events: bool,
     fonts: egui::FontDefinitions,
     loaded_scripts: LoadedScripts,
@@ -169,6 +170,7 @@ impl GetTubeApp {
             embed_cover: true,
             use_archive: true,
             create_subfolders: true,
+            force_download: false,
             show_events: false,
             fonts,
             loaded_scripts: LoadedScripts::default(),
@@ -1367,6 +1369,7 @@ impl GetTubeApp {
         let embed_cover = self.embed_cover;
         let use_archive = self.use_archive;
         let create_subfolders = self.create_subfolders;
+        let force_download = self.force_download;
         let parallel = self.parallel.max(1);
         let connections = self.connections;
         let cookies = self.cookies_browser.clone();
@@ -1822,20 +1825,27 @@ impl GetTubeApp {
                                 break;
                             }
 
-                            if Instant::now() < retry_deadline {
+                            if force_download || Instant::now() < retry_deadline {
                                 {
                                     let mut s = state.lock().unwrap();
+                                    let retry_msg = if force_download {
+                                        "Retrying (Force)..."
+                                    } else {
+                                        "Retrying..."
+                                    };
                                     set_status(
                                         &mut s,
                                         &target,
-                                        "Retrying...",
+                                        retry_msg,
                                         None,
                                         Some("-".to_string()),
                                     );
                                 }
                                 ctx.request_repaint();
-                                thread::sleep(Duration::from_millis(500));
+                                let delay = if force_download { 1500 } else { 500 };
+                                thread::sleep(Duration::from_millis(delay));
                             } else {
+
                                 exit_ok = false;
                                 break;
                             }
@@ -2107,6 +2117,9 @@ impl eframe::App for GetTubeApp {
                     ui.checkbox(&mut self.embed_cover, "Embed Cover");
                     ui.checkbox(&mut self.use_archive, "Use Archive");
                     ui.checkbox(&mut self.create_subfolders, "Create Subfolders");
+                    ui.checkbox(&mut self.force_download, "Force")
+                        .on_hover_text("Keep retrying until the current file finishes");
+
                 });
             });
 
