@@ -1,14 +1,18 @@
 [package]
 name = "gettube-rs"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
+description = "Fast, cross-platform desktop GUI downloader for YouTube, YouTube Music, channels, and yt-dlp sites"
+license = "MIT"
+repository = "https://github.com/mastr-omar/gettube-rs"
 
 [dependencies]
 eframe = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rfd = "0.15"          # نافذة اختيار المجلد الأصلية (Dolphin / Windows Explorer)
-arboard = "3"         # للصق الرابط من الحافظة (Paste)
-unicode-bidi = "0.3"
-[build-dependencies]
+rfd = "0.15"          # Native folder & file dialogs (Dolphin / GTK / Windows Explorer)
+arboard = "3"         # Cross-platform clipboard support
+unicode-bidi = "0.3"  # BiDi reordering for Arabic & RTL titles
+
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

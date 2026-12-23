@@ -1,7 +1,13 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
-        let mut res = winresource::WindowsResource::new();
-        res.set_icon("icon.ico");
-        res.compile().expect("Failed to compile Windows icon resource");
+    #[cfg(windows)]
+    {
+        if std::path::Path::new("icon.ico").is_file() {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon("icon.ico");
+            if let Err(e) = res.compile() {
+                println!("cargo:warning=Could not embed Windows icon: {e}");
+            }
+        }
     }
+    println!("cargo:rerun-if-changed=icon.ico");
 }
